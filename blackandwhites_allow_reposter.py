@@ -90,7 +90,7 @@ def post_datetime(post):
 
 # ============================================================
 # MEDIA DETECTION
-# Based on the existing working HotBleusky scripts
+# Based on existing working HotBleusky scripts
 # ============================================================
 
 def embed_type(post):
@@ -205,6 +205,7 @@ def load_state():
     default = {
         "pending": [],
         "seen_uris": [],
+        "liked_uris": [],
     }
 
     if not STATE_FILE.exists():
@@ -216,6 +217,10 @@ def load_state():
 
         for key, value in default.items():
             state.setdefault(key, value)
+
+        # Compatibility with existing pending queue.
+        for item in state["pending"]:
+            item.setdefault("reposted", False)
 
         return state
 
@@ -316,7 +321,8 @@ def fetch_recent_posts(client):
     )
 
     logging.info(
-        "Berichten binnen 2 uur: %s",
+        "Berichten binnen %s uur: %s",
+        LOOKBACK_HOURS,
         len(recent_posts),
     )
 
@@ -373,6 +379,7 @@ def add_candidates(feed_items, state):
             "created_at": created.isoformat(),
             "author": post.author.handle,
             "text": get_text(post),
+            "reposted": False,
         })
 
         pending_uris.add(uri)
@@ -407,56 +414,142 @@ def add_candidates(feed_items, state):
 
 
 # ============================================================
-# REPOST QUEUE
+# REPOST + LIKE QUEUE
 # ============================================================
 
-def repost_pending(client, state):
+def repost_and_like_pending(client, state):
 
-    successful = 0
+    reposted_count = 0
+    liked_count = 0
+    failed_likes = 0
+
+    liked_uris = set(state["liked_uris"])
 
     while (
         state["pending"]
-        and successful < MAX_REPOSTS_PER_RUN
+        and reposted_count < MAX_REPOSTS_PER_RUN
     ):
 
         item = state["pending"][0]
 
-        try:
+        uri = item["uri"]
+        cid = item["cid"]
+        author = item["author"]
 
-            client.repost(
-                item["uri"],
-                item["cid"],
-            )
+        # ----------------------------------------------------
+        # STEP 1: REPOST
+        # ----------------------------------------------------
 
-            logging.info(
-                "REPOST OK | @%s | %s",
-                item["author"],
-                item["uri"],
-            )
+        if not item.get("reposted", False):
 
-            state["seen_uris"].append(
-                item["uri"]
-            )
+            try:
 
-            state["pending"].pop(0)
+                client.repost(uri, cid)
 
-            successful += 1
+                item["reposted"] = True
+                reposted_count += 1
 
-            save_state(state)
+                # Save immediately after successful repost.
+                save_state(state)
 
-            time.sleep(SLEEP_SECONDS)
+                logging.info(
+                    "REPOST OK | @%s | %s",
+                    author,
+                    uri,
+                )
 
-        except Exception as error:
+                time.sleep(SLEEP_SECONDS)
 
-            logging.error(
-                "REPOST FOUT | %s | %s",
-                item["uri"],
-                error,
-            )
+            except Exception as error:
 
-            break
+                logging.error(
+                    "REPOST FOUT | @%s | %s | %s",
+                    author,
+                    uri,
+                    error,
+                )
 
-    return successful
+                break
+
+        # ----------------------------------------------------
+        # STEP 2: LIKE
+        # ----------------------------------------------------
+
+        if uri not in liked_uris:
+
+            try:
+
+                client.like(uri, cid)
+
+                liked_uris.add(uri)
+                state["liked_uris"] = sorted(liked_uris)
+
+                liked_count += 1
+
+                logging.info(
+                    "LIKE OK | @%s | %s",
+                    author,
+                    uri,
+                )
+
+                save_state(state)
+
+                time.sleep(SLEEP_SECONDS)
+
+            except Exception as error:
+
+                error_text = str(error).lower()
+
+                # An existing like is also considered completed.
+                if (
+                    "already exists" in error_text
+                    or "duplicate" in error_text
+                ):
+
+                    liked_uris.add(uri)
+                    state["liked_uris"] = sorted(liked_uris)
+
+                    logging.info(
+                        "LIKE BESTOND AL | @%s | %s",
+                        author,
+                        uri,
+                    )
+
+                    save_state(state)
+
+                else:
+
+                    failed_likes += 1
+
+                    logging.error(
+                        "LIKE FOUT | @%s | %s | %s",
+                        author,
+                        uri,
+                        error,
+                    )
+
+                    # Keep item in queue.
+                    # Next run retries the like without reposting.
+                    break
+
+        # ----------------------------------------------------
+        # STEP 3: COMPLETE ITEM
+        # ----------------------------------------------------
+
+        state["seen_uris"].append(uri)
+        state["seen_uris"] = list(
+            dict.fromkeys(state["seen_uris"])
+        )
+
+        state["pending"].pop(0)
+
+        save_state(state)
+
+    return {
+        "reposted": reposted_count,
+        "liked": liked_count,
+        "failed_likes": failed_likes,
+    }
 
 
 # ============================================================
@@ -496,7 +589,7 @@ def main():
 
     add_candidates(feed_items, state)
 
-    reposted = repost_pending(
+    result = repost_and_like_pending(
         client,
         state,
     )
@@ -506,7 +599,12 @@ def main():
     logging.info("====================================")
     logging.info("RUN VOLTOOID")
     logging.info("Lookback: %s uur", LOOKBACK_HOURS)
-    logging.info("Reposts: %s", reposted)
+    logging.info("Reposts: %s", result["reposted"])
+    logging.info("Likes: %s", result["liked"])
+    logging.info(
+        "Mislukte likes: %s",
+        result["failed_likes"],
+    )
     logging.info(
         "Resterende wachtrij: %s",
         len(state["pending"]),
