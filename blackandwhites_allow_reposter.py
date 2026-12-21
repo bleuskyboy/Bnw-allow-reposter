@@ -20,7 +20,7 @@ ALLOWLIST_URI = (
     "app.bsky.graph.list/3n574odupbz2w"
 )
 
-LOOKBACK_HOURS = 1
+LOOKBACK_HOURS = 2
 
 TRIGGER_EMOJIS = (
     "🤍🖤",
