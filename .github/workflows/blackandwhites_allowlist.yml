@@ -44,7 +44,7 @@ jobs:
           BSKY_USERNAME: ${{ secrets.BSKY_USERNAME }}
           BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
         run: |
-          python blackandwhites_allowlist_reposter.py
+          python blackandwhites_allow_reposter.py
 
       - name: Save state file
         if: always()
