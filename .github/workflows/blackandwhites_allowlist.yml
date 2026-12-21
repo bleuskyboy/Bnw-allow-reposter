@@ -1,0 +1,54 @@
+
+name: BlackAndWhites Allowlist Reposter
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blackandwhites-allowlist-reposter
+  cancel-in-progress: false
+
+jobs:
+  repost:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install atproto
+
+      - name: Restore state file
+        uses: actions/cache/restore@v4
+        with:
+          path: blackandwhites_allow_state.json
+          key: blackandwhites-state-${{ github.run_id }}
+          restore-keys: |
+            blackandwhites-state-
+
+      - name: Run BlackAndWhites reposter
+        env:
+          BSKY_USERNAME: ${{ secrets.BSKY_USERNAME }}
+          BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
+        run: |
+          python blackandwhites_allowlist_reposter.py
+
+      - name: Save state file
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: blackandwhites_allow_state.json
+          key: blackandwhites-state-${{ github.run_id }}
