@@ -10,7 +10,7 @@ from atproto import Client
 
 
 # ============================================================
-# SETTINGS
+# CONFIGURATION
 # ============================================================
 
 TARGET_ACCOUNT = "blackandwhites.bsky.social"
@@ -22,10 +22,7 @@ ALLOWLIST_URI = (
 
 LOOKBACK_HOURS = 2
 
-TRIGGER_EMOJIS = (
-    "🤍🖤",
-    "🖤🤍",
-)
+TRIGGER_EMOJIS = ("🤍🖤", "🖤🤍")
 
 MAX_REPOSTS_PER_RUN = 50
 PAGE_SIZE = 100
@@ -34,7 +31,6 @@ SLEEP_SECONDS = 1.5
 
 STATE_FILE = Path("blackandwhites_allow_state.json")
 
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -42,75 +38,61 @@ logging.basicConfig(
 
 
 # ============================================================
-# STATE
+# GENERAL HELPERS
 # ============================================================
 
-def load_state():
-    if not STATE_FILE.exists():
-        return {
-            "pending": [],
-            "seen_uris": [],
-        }
-
-    try:
-        with STATE_FILE.open("r", encoding="utf-8") as file:
-            state = json.load(file)
-
-        state.setdefault("pending", [])
-        state.setdefault("seen_uris", [])
-
-        return state
-
-    except Exception as error:
-        raise RuntimeError(
-            f"Kan statebestand niet lezen: {error}"
-        )
+def get_value(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
 
 
-def save_state(state):
-    temporary_file = STATE_FILE.with_suffix(".tmp")
+def get_type(obj):
+    if obj is None:
+        return ""
 
-    with temporary_file.open("w", encoding="utf-8") as file:
-        json.dump(
-            state,
-            file,
-            indent=2,
-            ensure_ascii=False,
-        )
+    value = get_value(obj, "$type", "")
 
-    temporary_file.replace(STATE_FILE)
+    if value:
+        return str(value)
 
+    return type(obj).__name__
 
-# ============================================================
-# POST HELPERS
-# ============================================================
 
 def get_created_at(post):
-    value = getattr(post.record, "created_at", None)
+    record = get_value(post, "record")
+    value = get_value(record, "created_at")
+
+    if not value:
+        value = get_value(post, "indexed_at")
 
     if not value:
         return None
 
     try:
-        result = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
+        if isinstance(value, datetime):
+            result = value
+        else:
+            result = datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
 
         if result.tzinfo is None:
             result = result.replace(tzinfo=timezone.utc)
 
         return result.astimezone(timezone.utc)
 
-    except (ValueError, AttributeError):
+    except (ValueError, TypeError):
         return None
 
 
-def get_post_text(post):
-    return getattr(post.record, "text", "") or ""
+def get_text(post):
+    record = get_value(post, "record")
+    return get_value(record, "text", "") or ""
 
 
 def has_trigger(post):
-    text = get_post_text(post)
+    text = get_text(post)
 
     return any(
         trigger in text
@@ -118,63 +100,120 @@ def has_trigger(post):
     )
 
 
-def has_own_media(post):
-    """
-    Alleen eigen afbeeldingen en video's.
-    Quote-posts en quote-with-media worden uitgesloten.
-    """
+# ============================================================
+# MEDIA DETECTION
+# ============================================================
 
-    embed = getattr(post.record, "embed", None)
+def is_direct_image_or_video(embed):
+    """
+    Accept direct image and video embeds only.
 
-    if embed is None:
-        embed = getattr(post, "embed", None)
+    Supports both record embed types and feed-view embed types.
+    Explicitly rejects quote and quote-with-media embeds.
+    """
 
     if embed is None:
         return False
 
-    class_name = type(embed).__name__
+    embed_type = get_type(embed)
 
-    # Atproto model classes
-    if class_name == "AppBskyEmbedImages":
+    accepted = {
+        "app.bsky.embed.images",
+        "app.bsky.embed.images#view",
+        "app.bsky.embed.video",
+        "app.bsky.embed.video#view",
+        "AppBskyEmbedImages",
+        "AppBskyEmbedImagesView",
+        "AppBskyEmbedVideo",
+        "AppBskyEmbedVideoView",
+    }
+
+    return embed_type in accepted
+
+
+def has_own_media(post):
+
+    # Feed-view embed: normally available on post.embed.
+    view_embed = get_value(post, "embed")
+
+    if is_direct_image_or_video(view_embed):
         return True
 
-    if class_name == "AppBskyEmbedVideo":
+    # Original record embed.
+    record = get_value(post, "record")
+    record_embed = get_value(record, "embed")
+
+    if is_direct_image_or_video(record_embed):
         return True
-
-    # Fallback voor modellen die als dictionary binnenkomen
-    if isinstance(embed, dict):
-        embed_type = embed.get("$type", "")
-
-        if embed_type == "app.bsky.embed.images":
-            return True
-
-        if embed_type == "app.bsky.embed.video":
-            return True
 
     return False
 
 
+# ============================================================
+# REPOST AND REPLY FILTERS
+# ============================================================
+
 def is_repost(feed_item):
-    return getattr(feed_item, "reason", None) is not None
+    return get_value(feed_item, "reason") is not None
 
 
 def is_eligible(feed_item):
-    post = feed_item.post
+
+    post = get_value(feed_item, "post")
+
+    if post is None:
+        return False, "missing_post"
 
     if is_repost(feed_item):
-        return False
+        return False, "repost"
 
     if not has_own_media(post):
-        return False
+        return False, "no_direct_photo_or_video"
 
     if not has_trigger(post):
-        return False
+        return False, "missing_trigger"
 
-    return True
+    return True, "eligible"
 
 
 # ============================================================
-# FETCH LIST FEED - LOOKBACK
+# STATE
+# ============================================================
+
+def load_state():
+
+    if not STATE_FILE.exists():
+        return {
+            "pending": [],
+            "seen_uris": [],
+        }
+
+    with STATE_FILE.open("r", encoding="utf-8") as file:
+        state = json.load(file)
+
+    state.setdefault("pending", [])
+    state.setdefault("seen_uris", [])
+
+    return state
+
+
+def save_state(state):
+
+    temporary = STATE_FILE.with_suffix(".tmp")
+
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(
+            state,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    temporary.replace(STATE_FILE)
+
+
+# ============================================================
+# FETCH LIST FEED
 # ============================================================
 
 def fetch_recent_posts(client):
@@ -184,21 +223,16 @@ def fetch_recent_posts(client):
         - timedelta(hours=LOOKBACK_HOURS)
     )
 
-    logging.info(
-        "Lookback actief: laatste %s uur.",
-        LOOKBACK_HOURS,
-    )
-
-    logging.info(
-        "Berichten vanaf: %s",
-        cutoff.isoformat(),
-    )
+    logging.info("====================================")
+    logging.info("LOOKBACK: %s UUR", LOOKBACK_HOURS)
+    logging.info("Vanaf UTC: %s", cutoff.isoformat())
+    logging.info("====================================")
 
     cursor = None
     recent_items = []
-    reached_cutoff = False
+    total_scanned = 0
 
-    for page_number in range(1, MAX_PAGES + 1):
+    for page in range(1, MAX_PAGES + 1):
 
         params = {
             "list": ALLOWLIST_URI,
@@ -208,64 +242,58 @@ def fetch_recent_posts(client):
         if cursor:
             params["cursor"] = cursor
 
-        response = client.app.bsky.feed.get_list_feed(
-            params
-        )
+        response = client.app.bsky.feed.get_list_feed(params)
 
-        feed_items = getattr(response, "feed", []) or []
+        feed = get_value(response, "feed", []) or []
 
-        if not feed_items:
+        if not feed:
             break
 
-        page_dates = []
+        total_scanned += len(feed)
 
-        for item in feed_items:
+        oldest_date_on_page = None
 
-            created_at = get_created_at(item.post)
+        for item in feed:
 
-            if not created_at:
+            post = get_value(item, "post")
+            created_at = get_created_at(post)
+
+            if created_at is None:
+                logging.warning(
+                    "Bericht zonder herkenbare datum overgeslagen."
+                )
                 continue
 
-            page_dates.append(created_at)
+            if (
+                oldest_date_on_page is None
+                or created_at < oldest_date_on_page
+            ):
+                oldest_date_on_page = created_at
 
             if created_at >= cutoff:
                 recent_items.append(item)
 
         logging.info(
-            "Pagina %s: %s berichten opgehaald, "
-            "%s binnen lookback.",
-            page_number,
-            len(feed_items),
-            sum(
-                1 for item in feed_items
-                if (
-                    get_created_at(item.post)
-                    and get_created_at(item.post) >= cutoff
-                )
-            ),
+            "Pagina %s: %s opgehaald, totaal binnen lookback: %s",
+            page,
+            len(feed),
+            len(recent_items),
         )
 
-        # Feed is normaal nieuwste eerst.
-        if page_dates and min(page_dates) < cutoff:
-            reached_cutoff = True
+        # Feed is newest-first. Stop zodra we voorbij de grens zijn.
+        if (
+            oldest_date_on_page is not None
+            and oldest_date_on_page < cutoff
+        ):
             break
 
-        cursor = getattr(response, "cursor", None)
+        cursor = get_value(response, "cursor")
 
         if not cursor:
             break
 
-    if not reached_cutoff:
-        logging.warning(
-            "Lookback-grens niet bereikt binnen %s pagina's. "
-            "Controleer of de lijst zeer actief is.",
-            MAX_PAGES,
-        )
-
-    logging.info(
-        "Totaal berichten binnen lookback: %s",
-        len(recent_items),
-    )
+    logging.info("Totaal gescand: %s", total_scanned)
+    logging.info("Binnen 2 uur: %s", len(recent_items))
 
     return recent_items
 
@@ -283,52 +311,61 @@ def add_candidates(feed_items, state):
 
     seen_uris = set(state["seen_uris"])
 
-    added = 0
-    rejected_repost = 0
-    rejected_media = 0
-    rejected_trigger = 0
+    counters = {
+        "eligible": 0,
+        "already_seen": 0,
+        "repost": 0,
+        "no_media": 0,
+        "no_trigger": 0,
+        "invalid_date": 0,
+    }
 
     candidates = []
 
     for feed_item in feed_items:
 
-        post = feed_item.post
-        uri = post.uri
+        post = get_value(feed_item, "post")
+        uri = get_value(post, "uri")
+
+        if not uri:
+            continue
 
         if uri in pending_uris or uri in seen_uris:
+            counters["already_seen"] += 1
             continue
 
-        if is_repost(feed_item):
-            rejected_repost += 1
-            continue
+        eligible, reason = is_eligible(feed_item)
 
-        if not has_own_media(post):
-            rejected_media += 1
-            continue
+        if not eligible:
 
-        if not has_trigger(post):
-            rejected_trigger += 1
+            if reason == "repost":
+                counters["repost"] += 1
+            elif reason == "no_direct_photo_or_video":
+                counters["no_media"] += 1
+            else:
+                counters["no_trigger"] += 1
+
             continue
 
         created_at = get_created_at(post)
 
-        if not created_at:
+        if created_at is None:
+            counters["invalid_date"] += 1
             continue
+
+        author = get_value(post, "author")
+        handle = get_value(author, "handle", "unknown")
 
         candidates.append({
             "uri": uri,
-            "cid": post.cid,
+            "cid": get_value(post, "cid"),
             "created_at": created_at.isoformat(),
-            "author": getattr(
-                post.author,
-                "handle",
-                "unknown",
-            ),
-            "text": get_post_text(post),
+            "author": handle,
+            "text": get_text(post),
         })
 
         pending_uris.add(uri)
-        added += 1
+        counters["eligible"] += 1
 
     candidates.sort(
         key=lambda item: item["created_at"]
@@ -340,33 +377,26 @@ def add_candidates(feed_items, state):
         key=lambda item: item["created_at"]
     )
 
+    logging.info("========== SELECTIE ==========")
+
+    for name, count in counters.items():
+        logging.info("%s: %s", name, count)
+
     logging.info(
-        "Nieuwe geschikte berichten: %s",
-        added,
+        "Nieuwe berichten in wachtrij: %s",
+        len(candidates),
     )
 
     logging.info(
-        "Uitgesloten reposts: %s",
-        rejected_repost,
-    )
-
-    logging.info(
-        "Uitgesloten zonder eigen media: %s",
-        rejected_media,
-    )
-
-    logging.info(
-        "Uitgesloten zonder emoji-trigger: %s",
-        rejected_trigger,
+        "Totale wachtrij: %s",
+        len(state["pending"]),
     )
 
     save_state(state)
 
-    return added
-
 
 # ============================================================
-# REPOST QUEUE
+# REPOST
 # ============================================================
 
 def repost_pending(client, state):
@@ -380,20 +410,20 @@ def repost_pending(client, state):
 
         item = state["pending"][0]
 
-        uri = item["uri"]
-        cid = item["cid"]
-
         try:
 
-            client.repost(uri, cid)
-
-            logging.info(
-                "REPOST OK | @%s | %s",
-                item.get("author", "unknown"),
-                uri,
+            client.repost(
+                item["uri"],
+                item["cid"],
             )
 
-            state["seen_uris"].append(uri)
+            logging.info(
+                "REPOST SUCCES | @%s | %s",
+                item["author"],
+                item["uri"],
+            )
+
+            state["seen_uris"].append(item["uri"])
             state["pending"].pop(0)
 
             successful += 1
@@ -405,12 +435,12 @@ def repost_pending(client, state):
         except Exception as error:
 
             logging.error(
-                "REPOST MISLUKT | %s | %s",
-                uri,
+                "REPOST FOUT | @%s | %s",
+                item.get("author", "unknown"),
                 error,
             )
 
-            # Bewaar het bericht voor de volgende run.
+            # Bewaar mislukte post voor volgende run.
             break
 
     return successful
@@ -427,25 +457,20 @@ def main():
 
     if not username or not password:
         raise RuntimeError(
-            "Secrets ontbreken: BSKY_USERNAME / BSKY_PASSWORD"
+            "BSKY_USERNAME of BSKY_PASSWORD ontbreekt."
         )
 
-    logging.info(
-        "BlackAndWhites Allowlist Reposter gestart."
-    )
+    if username.lower() != TARGET_ACCOUNT.lower():
+        raise RuntimeError(
+            f"Verkeerd account. Verwacht {TARGET_ACCOUNT}"
+        )
+
+    logging.info("BlackAndWhites reposter gestart.")
 
     client = Client()
     client.login(username, password)
 
-    logging.info(
-        "Ingelogd als %s",
-        username,
-    )
-
-    if username.lower() != TARGET_ACCOUNT.lower():
-        raise RuntimeError(
-            f"Verkeerd account! Verwacht: {TARGET_ACCOUNT}"
-        )
+    logging.info("Ingelogd als %s", username)
 
     state = load_state()
 
@@ -453,26 +478,16 @@ def main():
 
     add_candidates(feed_items, state)
 
-    total_reposted = repost_pending(
-        client,
-        state,
-    )
+    reposted = repost_pending(client, state)
 
     save_state(state)
 
-    logging.info("------------------------------------")
+    logging.info("====================================")
     logging.info("RUN VOLTOOID")
     logging.info("Lookback: %s uur", LOOKBACK_HOURS)
-    logging.info("Reposts deze run: %s", total_reposted)
-    logging.info(
-        "Resterend in wachtrij: %s",
-        len(state["pending"]),
-    )
-    logging.info(
-        "Totaal bekende reposts: %s",
-        len(state["seen_uris"]),
-    )
-    logging.info("------------------------------------")
+    logging.info("Reposts: %s", reposted)
+    logging.info("Wachtrij: %s", len(state["pending"]))
+    logging.info("====================================")
 
 
 if __name__ == "__main__":
