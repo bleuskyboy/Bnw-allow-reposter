@@ -131,10 +131,7 @@ def embed_type(post):
 
 
 def has_media(post):
-    return embed_type(post) in {
-        "images",
-        "video",
-    }
+    return embed_type(post) == "images"
 
 
 def is_quote(post):
